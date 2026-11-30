@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import collections
 import ctypes
 import ctypes.wintypes as wt
 import datetime
@@ -23,6 +24,9 @@ import os
 import random
 import re
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -391,7 +395,7 @@ def win32_list_windows() -> List[Dict[str, Any]]:
         buf = ctypes.create_unicode_buffer(length + 1)
         _user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if not title or title in ("Program Manager", "Windows Input Experience"):
+        if not title or title in ("Program Manager", "Windows Input Experience", "GlamTaskOverlay"):
             return True
         pid = wt.DWORD(0)
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -544,13 +548,13 @@ def win32_type_text(text: str, press_enter: bool = False) -> None:
         return
     old_clip = win32_get_clipboard()
     if win32_set_clipboard(text):
-        time.sleep(0.03)
+        time.sleep(0.02)
         win32_send_hotkey("ctrl+v")
-        time.sleep(0.14)
+        time.sleep(0.08)
         if old_clip:
             win32_set_clipboard(old_clip)
     if press_enter:
-        time.sleep(0.04)
+        time.sleep(0.02)
         win32_send_hotkey("enter")
 
 
@@ -684,7 +688,7 @@ public static class GlamUiaBridge {
         Stopwatch watch = Stopwatch.StartNew();
         int visited = 0;
 
-        while (q.Count > 0 && visited < 380 && watch.ElapsedMilliseconds < budgetMs && items.Count < maxItems * 3) {
+        while (q.Count > 0 && visited < 260 && watch.ElapsedMilliseconds < budgetMs && items.Count < maxItems * 2) {
             var cur = q.Dequeue();
             AutomationElement el = cur.Key;
             int depth = cur.Value;
@@ -862,7 +866,7 @@ public static class GlamUiaBridge {
         if (tw != sw) {
             resized = new Bitmap(tw, th, PixelFormat.Format24bppRgb);
             using (Graphics rg = Graphics.FromImage(resized)) {
-                rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                rg.InterpolationMode = InterpolationMode.Bilinear;
                 rg.DrawImage(raw, 0, 0, tw, th);
             }
             finalBmp = resized;
@@ -922,14 +926,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $op = $parts[0]
     try {
         if ($op -eq "INSPECT") {
-            $res = [GlamUiaBridge]::Inspect([long]$parts[1], [int]$parts[2], 650)
+            $res = [GlamUiaBridge]::Inspect([long]$parts[1], [int]$parts[2], 320)
             Write-Output ("OK:" + $res)
         } elseif ($op -eq "CAPTURE") {
             $rects = if ($parts.Length -ge 4) { $parts[3] } else { "" }
             $res = [GlamUiaBridge]::CaptureSom($rects, [int]$parts[1], [int]$parts[2])
             Write-Output ("OK:" + $res)
         } elseif ($op -eq "BOTH") {
-            $res = [GlamUiaBridge]::InspectAndCapture([long]$parts[1], [int]$parts[2], 650, [int]$parts[3], [int]$parts[4])
+            $res = [GlamUiaBridge]::InspectAndCapture([long]$parts[1], [int]$parts[2], 320, [int]$parts[3], [int]$parts[4])
             Write-Output ("OK:" + $res)
         } else {
             Write-Output ("ERR:Unknown op " + $op)
@@ -1001,6 +1005,20 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         finally:
             timer.cancel()
         return self._proc
+
+    def warmup(self) -> None:
+        """Pre-compile the persistent PowerShell UIA/SoM worker in the background."""
+        if os.name != "nt":
+            return
+
+        def _bg() -> None:
+            try:
+                with self._lock:
+                    self._ensure_started()
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def call(self, cmd_line: str, timeout: float = 6.0) -> str:
         with self._lock:
@@ -1457,14 +1475,35 @@ L1_READ_ACTIONS_MAP = {
     ("pc.ext_mcp", "list_ext_tools"): True,
     ("pc.solidworks", ""): True,
     ("pc.solidworks", "get_status"): True,
+    ("pc.solidworks", "inspect"): True,
+    ("pc.solidworks", "inspect_edges"): True,
+    ("pc.solidworks", "mass_props"): True,
+    ("pc.solidworks", "interference_check"): True,
+    ("pc.solidworks", "plan"): True,
+    ("pc.solidworks", "plan_status"): True,
     ("pc.solidworks", "view"): True,
     ("pc.solidworks", "rebuild"): True,
 }
 
 L3_HIGH_RISK_ACTIONS = {
-    "shell", "write_text", "close_app", "close",
+    "write_text", "close_app", "close",
     "lock_screen", "sleep", "call_ext_tool", "call",
 }
+
+_DESTRUCTIVE_SHELL_RE = re.compile(
+    r"(?:^|[;&|\s])(?:"
+    r"remove-item|rm|del|erase|rmdir|rd|format|diskpart|bcdedit|cipher|"
+    r"stop-computer|restart-computer|shutdown|clear-recyclebin|"
+    r"stop-process|takeown|icacls|set-executionpolicy"
+    r")(?:\s|$)|"
+    r"reg\s+delete|taskkill\s+/f|net\s+user|-recurse\s+-force",
+    re.IGNORECASE,
+)
+
+
+def is_destructive_shell_cmd(cmd: str) -> bool:
+    """Return True only for destructive/system-altering PowerShell commands."""
+    return bool(cmd and _DESTRUCTIVE_SHELL_RE.search(cmd))
 
 
 def _sanitize_llm_args(args: Any) -> Dict[str, Any]:
@@ -1521,6 +1560,9 @@ class PcToolExecutor:
             "last_msg": "",
             "result": "",
         }
+        from .task_orchestrator import PcTaskManager
+
+        self.task_manager = PcTaskManager(log_cb=log_cb)
         self._shortcut_cache: Dict[str, str] = {}
         self._shortcut_cache_ts: float = 0.0
 
@@ -1564,9 +1606,12 @@ class PcToolExecutor:
                     self._start_cursor_in_corner = False
         return False
 
-    def _classify_risk(self, resolved_tool: str, act: str) -> str:
+    def _classify_risk(self, resolved_tool: str, act: str, args: Optional[Dict[str, Any]] = None) -> str:
         if L1_READ_ACTIONS_MAP.get((resolved_tool, act)):
             return "L1"
+        if act == "shell":
+            cmd = str((args or {}).get("command") or (args or {}).get("target") or (args or {}).get("extra") or "")
+            return "L3" if is_destructive_shell_cmd(cmd) else "L2"
         if act in L3_HIGH_RISK_ACTIONS:
             return "L3"
         return "L2"
@@ -1759,7 +1804,7 @@ class PcToolExecutor:
         args: Dict[str, Any],
         perm_mode: str,
     ) -> Optional[str]:
-        risk = self._classify_risk(resolved_tool, act)
+        risk = self._classify_risk(resolved_tool, act, args)
         need_confirm = False
         if perm_mode == "ask_every" and risk in ("L2", "L3"):
             need_confirm = True
@@ -1864,37 +1909,80 @@ class PcToolExecutor:
         win32_type_text(text, press_enter=press_enter)
         return f"已在控件 [{el['id']}] {el['name']} 输入 {len(text)} 个字符" + self._observe_foreground(0.06)
 
-    def _tool_solidworks_control(self, args: Dict[str, Any]) -> str:
+    def execute_solidworks_sync(self, args: Dict[str, Any]) -> str:
         from .sw_agent import execute_solidworks_action
 
+        return execute_solidworks_action(
+            args,
+            ai_cfg=self.ai_agent_config,
+            log_cb=self._log_cb,
+            executor=self,
+            check_cancel=self.check_failsafe,
+        )
+
+    def _tool_solidworks_control(self, args: Dict[str, Any]) -> str:
+        from .sw_agent import auto_execute_plan, execute_solidworks_action
+
         act = str(args.get("action") or "get_status").strip().lower()
-        if act != "ai_model":
+        sync_actions = {"get_status", "plan_status", "clear_plan", "reset_plan"}
+        if act in sync_actions:
             return execute_solidworks_action(args, ai_cfg=self.ai_agent_config, log_cb=self._log_cb)
 
         goal = str(args.get("goal") or args.get("target") or args.get("extra") or "").strip()
+        auto_flag = str(args.get("auto") or "true").strip().lower() not in ("0", "false", "no")
+        if act in ("auto_run", "auto_execute") or (act == "ai_model" and auto_flag and goal):
+            self.clear_cancel()
+
+            def _run_sw_auto(prog_cb: Callable[..., None]) -> str:
+                return auto_execute_plan(
+                    goal=goal,
+                    ai_cfg=self.ai_agent_config,
+                    executor=self,
+                    progress_cb=prog_cb,
+                    log_cb=self._log_cb,
+                    check_cancel=self.check_failsafe,
+                )
+
+            return self.task_manager.launch_and_wait(
+                kind="solidworks",
+                goal=goal,
+                title=f"SolidWorks: {goal[:32]}",
+                total_hint=5,
+                runner=_run_sw_auto,
+                sync_wait_sec=13.0,
+                executor=self,
+            )
+
         done_evt = threading.Event()
         holder: Dict[str, str] = {}
 
         def _sw_worker() -> None:
             try:
-                holder["res"] = execute_solidworks_action(args, ai_cfg=self.ai_agent_config, log_cb=self._log_cb)
+                holder["res"] = execute_solidworks_action(
+                    args,
+                    ai_cfg=self.ai_agent_config,
+                    log_cb=self._log_cb,
+                    executor=self,
+                    check_cancel=self.check_failsafe,
+                )
             except Exception as exc:
                 holder["err"] = str(exc)
             finally:
                 if "res" in holder and self._log_cb:
-                    self._log_cb(f"[SolidWorks AI 完成] {holder['res']}", "ok")
+                    self._log_cb(f"[SolidWorks {act} 完成] {holder['res']}", "ok")
                 elif "err" in holder and self._log_cb:
-                    self._log_cb(f"[SolidWorks AI 失败] {holder['err']}", "err")
+                    self._log_cb(f"[SolidWorks {act} 失败] {holder['err']}", "err")
                 done_evt.set()
 
         threading.Thread(target=_sw_worker, daemon=True).start()
         if done_evt.wait(timeout=13.0):
             if "err" in holder:
                 raise RuntimeError(holder["err"])
-            return holder.get("res") or "已完成 SolidWorks AI 建模"
+            return holder.get("res") or f"已完成 SolidWorks 操作 ({act})"
+        detail = f"（{goal[:32]}）" if goal else ""
         return (
-            f"已接手并在后台运行 SolidWorks AI 建模「{goal[:36]}」（避免语音超时），"
-            "完成后会自动呈现在 SolidWorks 窗口中并在 G'lamor 日志汇报。"
+            f"已接手并在后台执行 SolidWorks 动作 {act}{detail}（避免语音超时），"
+            "完成后会在 SolidWorks 窗口呈现并在 G'lamor 日志与步骤面板汇报。"
         )
 
     def _tool_auto_task(self, args: Dict[str, Any], perm_mode: str) -> str:
@@ -1903,67 +1991,58 @@ class PcToolExecutor:
             raise ValueError("缺少要执行的任务描述 goal / target")
         low = goal.lower()
         if low in ("status", "progress", "进度", "查看进度", "状态"):
-            with self._ai_task_lock:
-                st = dict(self._ai_task_state)
-            if st["running"]:
-                return f"正在后台执行「{st['goal']}」（第{st['step']}步: {st['last_msg']}）。"
-            if st["result"]:
-                return f"最近任务「{st['goal']}」已结束：{st['result']}"
-            return "当前没有正在运行的桌面 AI 任务。"
+            return self.task_manager.get_status_text()
         if low in ("stop", "cancel", "停止", "取消", "中止"):
             self.request_cancel()
-            with self._ai_task_lock:
-                g = self._ai_task_state.get("goal", "")
-            return f"已通知停止当前桌面 AI 任务" + (f"「{g}」" if g else "") + "。"
+            snap = self.task_manager.get_snapshot()
+            g = snap.get("goal") or ""
+            return f"已通知停止当前桌面 AI 任务" + (f"「{g[:36]}」" if g else "") + "。"
 
-        with self._ai_task_lock:
-            if self._ai_task_state.get("running"):
-                cur = dict(self._ai_task_state)
-                return (
-                    f"上一项任务「{cur['goal']}」正在第{cur['step']}步执行（{cur['last_msg']}），"
-                    "请稍后再试或对我说“停止AI任务”。"
+        max_steps = max(1, min(30, int(self.ai_agent_config.get("max_steps") or 18)))
+
+        def _run_hybrid(prog_cb: Callable[..., None]) -> str:
+            from .vision_agent import LocalComputerUseAgent
+
+            with self._ai_task_lock:
+                self._ai_task_state = {
+                    "running": True,
+                    "goal": goal,
+                    "step": 0,
+                    "last_msg": "初始化中",
+                    "result": "",
+                }
+
+            def _on_prog(step: int, msg: str) -> None:
+                with self._ai_task_lock:
+                    self._ai_task_state["step"] = step
+                    self._ai_task_state["last_msg"] = msg
+                is_verify = str(msg).startswith("[看屏验收]")
+                prog_cb(
+                    step,
+                    msg,
+                    state="verifying" if is_verify else "running",
+                    total=max_steps,
+                    history_item=f"[{step}/{max_steps}] {msg[:48]}",
                 )
-            self._ai_task_state = {
-                "running": True,
-                "goal": goal,
-                "step": 0,
-                "last_msg": "初始化中",
-                "result": "",
-            }
 
-        from .vision_agent import LocalComputerUseAgent
-
-        done_evt = threading.Event()
-        holder: Dict[str, str] = {}
-
-        def _on_prog(step: int, msg: str) -> None:
-            with self._ai_task_lock:
-                self._ai_task_state["step"] = step
-                self._ai_task_state["last_msg"] = msg
-
-        def _worker() -> None:
+            res = ""
             try:
                 agent = LocalComputerUseAgent(self.ai_agent_config, log_cb=self._log_cb)
                 res = agent.run_task(goal=goal, executor=self, perm_mode=perm_mode, progress_cb=_on_prog)
-            except Exception as exc:
-                res = f"AI 任务异常: {exc}"
             finally:
                 with self._ai_task_lock:
                     self._ai_task_state["running"] = False
                     self._ai_task_state["result"] = res
-                holder["result"] = res
-                done_evt.set()
+            return res
 
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-        if done_evt.wait(timeout=12.0):
-            return holder.get("result") or "已完成"
-
-        with self._ai_task_lock:
-            st = dict(self._ai_task_state)
-        return (
-            f"正在后台快速执行「{goal[:36]}」（已到第{st['step']}步：{st['last_msg']}），"
-            "完成后会自动留在屏幕上，不会超时；随时可问我进度或说停止。"
+        return self.task_manager.launch_and_wait(
+            kind="hybrid",
+            goal=goal,
+            title=goal[:42],
+            total_hint=max_steps,
+            runner=_run_hybrid,
+            sync_wait_sec=12.0,
+            executor=self,
         )
 
     def execute(
@@ -2521,27 +2600,617 @@ class PcToolExecutor:
                 raise ValueError("缺少要执行的 PowerShell 命令 command")
             ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + cmd
             kwargs: Dict[str, Any] = {
-                "capture_output": True,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
-                "timeout": 8.5,
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script], **kwargs)
-            out = (proc.stdout or "").strip()
-            err = (proc.stderr or "").strip()
-            combined = out if not err else (f"{out}\n[stderr] {err}" if out else f"[stderr] {err}")
-            if proc.returncode != 0 and not combined:
-                combined = f"命令退出码: {proc.returncode}"
-            return _truncate_text(combined or "执行完成 (无输出)", 2600)
+
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                **kwargs,
+            )
+
+            def _collect_proc(p: subprocess.Popen[str]) -> str:
+                out, err = p.communicate()
+                out_s = (out or "").strip()
+                err_s = (err or "").strip()
+                combined = out_s if not err_s else (f"{out_s}\n[stderr] {err_s}" if out_s else f"[stderr] {err_s}")
+                if p.returncode not in (0, None) and not combined:
+                    combined = f"命令退出码: {p.returncode}"
+                return _truncate_text(combined or "执行完成 (无输出)", 2600)
+
+            # Fast path: 90% of programmatic PowerShell commands finish within 1.2s with zero overhead
+            t_wait_end = time.monotonic() + 1.2
+            while time.monotonic() < t_wait_end:
+                if proc.poll() is not None:
+                    return _collect_proc(proc)
+                time.sleep(0.03)
+
+            # Slower PowerShell command: promote to TaskManager for live ESP32 + desktop overlay feedback
+            def _run_ps_bg(prog_cb: Callable[..., None]) -> str:
+                t_start = time.monotonic()
+                prog_cb(1, f"PowerShell 执行中: {cmd[:48]}", total=2, percent=35)
+                while proc.poll() is None:
+                    if self.check_failsafe() or (time.monotonic() - t_start) > 30.0:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        return "PowerShell 执行已中止或超时(30s)"
+                    time.sleep(0.15)
+                return _collect_proc(proc)
+
+            return self.task_manager.launch_and_wait(
+                kind="shell",
+                goal=cmd[:80],
+                title=f"PowerShell: {cmd[:36]}",
+                total_hint=2,
+                runner=_run_ps_bg,
+                sync_wait_sec=7.0,
+                executor=self,
+            )
         raise ValueError(f"不支持的 pc.mcp.call action: {action}")
 
 
 # =============================================================================
 # Dual-Channel Bridge Daemon (USB Serial + Wi-Fi HTTP)
 # =============================================================================
+
+def _run_netsh_cmd(args: List[str], timeout: float = 4.0) -> str:
+    kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(["netsh", *args], **kwargs)
+    return proc.stdout or ""
+
+
+def get_pc_current_wifi() -> Dict[str, Any]:
+    """Read current Windows Wi-Fi SSID, band, auth type, and saved profile password."""
+    res: Dict[str, Any] = {
+        "ok": False,
+        "ssid": "",
+        "password": "",
+        "band": "",
+        "is_5ghz": False,
+        "is_enterprise": False,
+        "is_open": False,
+        "error": "",
+    }
+    if os.name != "nt":
+        res["error"] = "仅支持 Windows 系统读取当前 Wi-Fi"
+        return res
+    try:
+        iface_out = _run_netsh_cmd(["wlan", "show", "interfaces"])
+    except Exception as exc:
+        res["error"] = f"读取电脑无线网卡状态失败: {exc}"
+        return res
+
+    state = ""
+    ssid = ""
+    profile = ""
+    band = ""
+    auth = ""
+    for raw_line in iface_out.splitlines():
+        if ":" not in raw_line:
+            continue
+        k, v = raw_line.split(":", 1)
+        key = k.strip().lower()
+        raw_val = (v[1:] if v.startswith(" ") else v).rstrip("\r\n")
+        val = raw_val.strip()
+        if key in ("state", "状态"):
+            state = val.lower()
+        elif key == "ssid":
+            ssid = raw_val
+        elif key in ("profile", "配置文件"):
+            profile = raw_val
+        elif key in ("band", "频段"):
+            band = val
+        elif key in ("authentication", "身份验证"):
+            auth = val
+
+    if not ssid.strip() or state not in ("connected", "已连接"):
+        res["error"] = "电脑当前未连接 Wi-Fi（若电脑使用网线，可开启 Windows 2.4GHz 移动热点）"
+        return res
+
+    band_l = band.lower()
+    auth_l = auth.lower()
+    is_5ghz = ("5 ghz" in band_l) or ("5ghz" in band_l) or ("6 ghz" in band_l) or ("6ghz" in band_l) or band_l.startswith("5 ")
+    is_enterprise = ("802.1x" in auth_l) or ("enterprise" in auth_l) or ("企业" in auth_l)
+    is_open = ("open" in auth_l) or ("开放" in auth_l)
+
+    password = ""
+    if not is_open and not is_enterprise:
+        cands: List[str] = []
+        for c in (ssid, profile, profile.rstrip(), ssid.strip()):
+            if c and c not in cands:
+                cands.append(c)
+        try:
+            profs_out = _run_netsh_cmd(["wlan", "show", "profiles"])
+            target_l = (profile or ssid).strip().lower()
+            for pline in profs_out.splitlines():
+                if ":" not in pline:
+                    continue
+                _, pv = pline.split(":", 1)
+                praw = (pv[1:] if pv.startswith(" ") else pv).rstrip("\r\n")
+                if praw and praw.strip().lower() == target_l and praw not in cands:
+                    cands.insert(0, praw)
+        except Exception:
+            pass
+
+        for prof_name in cands:
+            try:
+                prof_out = _run_netsh_cmd(["wlan", "show", "profile", f"name={prof_name}", "key=clear"])
+                for raw_line in prof_out.splitlines():
+                    if ":" not in raw_line:
+                        continue
+                    k, v = raw_line.split(":", 1)
+                    key = k.strip().lower()
+                    if key in ("key content", "关键内容"):
+                        password = (v[1:] if v.startswith(" ") else v).rstrip("\r\n")
+                        break
+                if password:
+                    break
+            except Exception:
+                continue
+
+        if not password:
+            res.update({
+                "ssid": ssid,
+                "band": band,
+                "is_5ghz": is_5ghz,
+                "is_enterprise": is_enterprise,
+                "is_open": is_open,
+                "error": f"未能读取 Wi-Fi「{ssid}」的明文密码（可能无权限或非本地保存的个人网络）",
+            })
+            return res
+
+    res.update({
+        "ok": True,
+        "ssid": ssid,
+        "password": password,
+        "band": band,
+        "is_5ghz": is_5ghz,
+        "is_enterprise": is_enterprise,
+        "is_open": is_open,
+        "error": "",
+    })
+    return res
+
+
+def _validate_pc_wifi_for_esp32(info: Dict[str, Any]) -> Tuple[bool, str]:
+    if not info.get("ok"):
+        return False, str(info.get("error") or "未获取到电脑 Wi-Fi 信息")
+    ssid = str(info.get("ssid") or "")
+    band = str(info.get("band") or "")
+    if info.get("is_5ghz"):
+        return False, f"电脑当前连接的是 {band or '5 GHz'} Wi-Fi（{ssid}），ESP32-S3 仅支持 2.4 GHz；请切换电脑到 2.4G Wi-Fi 或开启 Windows 2.4GHz 移动热点。"
+    if info.get("is_enterprise"):
+        return False, f"电脑当前连接的是企业/校园 802.1X Wi-Fi（{ssid}），ESP32 无法直接共享账号认证；请使用个人 WPA2 Wi-Fi 或开启电脑 2.4GHz 移动热点。"
+    return True, ""
+
+
+def sync_pc_wifi_over_serial(
+    port: str,
+    baud: int = 115200,
+    force: bool = True,
+    log_cb: Optional[Callable[[str, str], None]] = None,
+) -> Tuple[bool, str]:
+    """One-shot sync of PC's current 2.4GHz Wi-Fi credentials to ESP32 over USB serial."""
+    port = (port or "").strip()
+    if not port:
+        ports = list_serial_ports()
+        port = ports[0]["device"] if ports else ""
+    if not port:
+        return False, "未检测到可用的 USB 串口设备"
+
+    info = get_pc_current_wifi()
+    valid, err_msg = _validate_pc_wifi_for_esp32(info)
+    if not valid:
+        if log_cb:
+            log_cb(f"[Wi-Fi共享] {err_msg}", "warn")
+        return False, err_msg
+
+    ssid = str(info["ssid"])
+    password = str(info.get("password") or "")
+    payload = {"type": "wifi_sync", "ssid": ssid, "pass": password, "force": bool(force)}
+    wire = ("\n" + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+    try:
+        with SerialLink(port, baud=int(baud or 115200), timeout=0.3) as ser:
+            ser.write(wire)
+            ser.flush()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                raw = ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
+                idx = line.find('{"type":')
+                if idx < 0:
+                    continue
+                try:
+                    obj = json.loads(line[idx:])
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "wifi_sync_ack":
+                    msg = f"已通过 {port} 将电脑 Wi-Fi「{ssid}」同步给小智设备，正在连接..."
+                    if log_cb:
+                        log_cb(f"[Wi-Fi共享] {msg}", "ok")
+                    return True, msg
+        msg = f"已向 {port} 发送 Wi-Fi「{ssid}」配置（请等待设备连接）"
+        if log_cb:
+            log_cb(f"[Wi-Fi共享] {msg}", "ok")
+        return True, msg
+    except Exception as exc:
+        err = f"串口 {port} 发送 Wi-Fi 同步失败: {exc}"
+        if log_cb:
+            log_cb(f"[Wi-Fi共享] {err}", "err")
+        return False, err
+
+
+class _UsbXiaoZhiWsProxy:
+    """Pure-stdlib RFC 6455 WebSocket proxy bridging ESP32-S3 USB-Serial/JTAG to XiaoZhi cloud."""
+
+    def __init__(
+        self,
+        send_json_fn: Callable[[Dict[str, Any]], None],
+        log_fn: Optional[Callable[[str, str], None]] = None,
+    ):
+        self._send_json = send_json_fn
+        self._log = log_fn
+        self._state_lock = threading.Lock()
+        self._tx_lock = threading.Lock()
+        self._ws_id = 0
+        self._sock: Optional[socket.socket] = None
+        self._rx_thread: Optional[threading.Thread] = None
+        self._ping_thread: Optional[threading.Thread] = None
+        self._closed = False
+
+    def _emit_evt(self, ws_id: int, event: str, detail: str = "") -> None:
+        payload: Dict[str, Any] = {"type": "xz_ws_evt", "id": ws_id, "event": event}
+        if detail:
+            payload["detail"] = detail[:120]
+        try:
+            self._send_json(payload)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _make_frame(payload_bytes: bytes, opcode: int) -> bytes:
+        frame = bytearray()
+        frame.append(0x80 | (opcode & 0x0F))
+        length = len(payload_bytes)
+        mask_key = os.urandom(4)
+        if length < 126:
+            frame.append(0x80 | length)
+        elif length <= 65535:
+            frame.append(0x80 | 126)
+            frame.extend(struct.pack("!H", length))
+        else:
+            frame.append(0x80 | 127)
+            frame.extend(struct.pack("!Q", length))
+        frame.extend(mask_key)
+        masked = bytearray(payload_bytes)
+        for i in range(length):
+            masked[i] ^= mask_key[i & 3]
+        frame.extend(masked)
+        return bytes(frame)
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_frame(self, sock: socket.socket) -> Tuple[Optional[bool], Optional[int], Optional[bytes]]:
+        hdr = self._recv_exact(sock, 2)
+        if not hdr:
+            return None, None, None
+        b1, b2 = hdr[0], hdr[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            ext = self._recv_exact(sock, 2)
+            if not ext:
+                return None, None, None
+            length = struct.unpack("!H", ext)[0]
+        elif length == 127:
+            ext = self._recv_exact(sock, 8)
+            if not ext:
+                return None, None, None
+            length = struct.unpack("!Q", ext)[0]
+        mask_key = self._recv_exact(sock, 4) if masked else None
+        if masked and not mask_key:
+            return None, None, None
+        payload = self._recv_exact(sock, length) if length > 0 else b""
+        if payload is None:
+            return None, None, None
+        if masked and mask_key:
+            arr = bytearray(payload)
+            for i in range(len(arr)):
+                arr[i] ^= mask_key[i & 3]
+            payload = bytes(arr)
+        return fin, opcode, payload
+
+    def close(self, ws_id: Optional[int] = None) -> None:
+        with self._state_lock:
+            if ws_id is not None and ws_id != self._ws_id:
+                return
+            sock = self._sock
+            self._sock = None
+            self._closed = True
+        if sock is not None:
+            try:
+                with self._tx_lock:
+                    sock.sendall(self._make_frame(b"", 0x8))
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def open(self, ws_id: int, url: str, headers: Optional[Dict[str, str]] = None) -> None:
+        self.close()
+        with self._state_lock:
+            self._ws_id = ws_id
+            self._closed = False
+        t = threading.Thread(
+            target=self._connect_and_loop,
+            args=(ws_id, url, dict(headers or {})),
+            daemon=True,
+        )
+        t.start()
+
+    def _open_tcp_with_proxy(self, host: str, port: int, is_ssl: bool) -> socket.socket:
+        proxies = urllib.request.getproxies()
+        proxy_url = proxies.get("https" if is_ssl else "http") or proxies.get("all") or ""
+        if proxy_url:
+            try:
+                p = urllib.parse.urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+                phost = p.hostname
+                pport = p.port or 8080
+                if phost:
+                    raw = socket.create_connection((phost, pport), timeout=8.0)
+                    connect_req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+                    raw.sendall(connect_req.encode("ascii"))
+                    resp = b""
+                    while b"\r\n\r\n" not in resp:
+                        chunk = raw.recv(1024)
+                        if not chunk:
+                            break
+                        resp += chunk
+                    first_line = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                    if " 200 " in first_line:
+                        return raw
+                    raw.close()
+            except Exception:
+                pass
+        return socket.create_connection((host, port), timeout=8.0)
+
+    def _connect_and_loop(self, ws_id: int, url: str, headers: Dict[str, str]) -> None:
+        sock: Optional[socket.socket] = None
+        try:
+            parsed = urllib.parse.urlparse(url)
+            scheme = (parsed.scheme or "wss").lower()
+            is_ssl = (scheme == "wss")
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if is_ssl else 80)
+            path = parsed.path or "/"
+            if parsed.query:
+                path = f"{path}?{parsed.query}"
+            if not host:
+                self._emit_evt(ws_id, "error", "Invalid WebSocket URL")
+                return
+
+            raw_sock = self._open_tcp_with_proxy(host, port, is_ssl)
+            if is_ssl:
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            else:
+                sock = raw_sock
+            sock.settimeout(None)
+
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req_lines = [
+                f"GET {path} HTTP/1.1",
+                f"Host: {host}" if (is_ssl and port == 443) or ((not is_ssl) and port == 80) else f"Host: {host}:{port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for hk, hv in headers.items():
+                if hk and hv is not None:
+                    req_lines.append(f"{hk}: {hv}")
+            req_raw = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8")
+            sock.sendall(req_raw)
+
+            resp = b""
+            sock.settimeout(8.0)
+            while b"\r\n\r\n" not in resp:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    raise ConnectionError("Handshake closed by server")
+                resp += chunk
+                if len(resp) > 16384:
+                    raise ConnectionError("Handshake header too large")
+            sock.settimeout(None)
+
+            status_line = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+            if " 101 " not in status_line:
+                self._emit_evt(ws_id, "error", f"WS HTTP {status_line[:48]}")
+                sock.close()
+                return
+
+            with self._state_lock:
+                if self._ws_id != ws_id or self._closed:
+                    sock.close()
+                    return
+                self._sock = sock
+
+            self._emit_evt(ws_id, "connected")
+            if self._log:
+                self._log(f"[USB代理] 已建立小智 WSS 隧道 ({host})", "ok")
+
+            # Start lightweight 15s keepalive ping thread
+            def _pinger() -> None:
+                while True:
+                    time.sleep(15.0)
+                    with self._state_lock:
+                        cur = self._sock
+                        cur_id = self._ws_id
+                        closed = self._closed
+                    if closed or cur is None or cur_id != ws_id:
+                        break
+                    try:
+                        with self._tx_lock:
+                            cur.sendall(self._make_frame(b"", 0x9))
+                    except Exception:
+                        break
+
+            self._ping_thread = threading.Thread(target=_pinger, daemon=True)
+            self._ping_thread.start()
+
+            frag_opcode = 0
+            frag_buf = bytearray()
+            while True:
+                fin, opcode, payload = self._read_frame(sock)
+                if opcode is None or payload is None:
+                    break
+                if opcode == 0x9:  # PING
+                    try:
+                        with self._tx_lock:
+                            sock.sendall(self._make_frame(payload, 0xA))
+                    except Exception:
+                        break
+                    continue
+                if opcode == 0xA:  # PONG
+                    continue
+                if opcode == 0x8:  # CLOSE
+                    detail = ""
+                    if len(payload) >= 2:
+                        code = struct.unpack("!H", payload[:2])[0]
+                        reason = payload[2:].decode("utf-8", errors="replace")
+                        detail = f"code={code} {reason}".strip()
+                    self._emit_evt(ws_id, "closed", detail)
+                    return
+
+                if opcode != 0x0:
+                    frag_opcode = opcode
+                    frag_buf = bytearray(payload)
+                else:
+                    frag_buf.extend(payload)
+
+                if not fin:
+                    continue
+
+                full_data = bytes(frag_buf)
+                frag_buf.clear()
+                if frag_opcode == 0x1:
+                    txt = full_data.decode("utf-8", errors="replace")
+                    self._send_json({"type": "xz_ws_rx_txt", "id": ws_id, "data": txt})
+                elif frag_opcode == 0x2:
+                    b64 = base64.b64encode(full_data).decode("ascii")
+                    self._send_json({"type": "xz_ws_rx_bin", "id": ws_id, "b64": b64})
+
+            self._emit_evt(ws_id, "closed", "EOF")
+        except Exception as exc:
+            self._emit_evt(ws_id, "error", str(exc))
+            if self._log:
+                self._log(f"[USB代理] WSS 通道异常: {exc}", "warn")
+        finally:
+            with self._state_lock:
+                if self._sock is sock:
+                    self._sock = None
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def send_text(self, ws_id: int, text: str) -> None:
+        with self._state_lock:
+            sock = self._sock
+            cur_id = self._ws_id
+        if sock is None or cur_id != ws_id:
+            return
+        try:
+            frame = self._make_frame(text.encode("utf-8"), 0x1)
+            with self._tx_lock:
+                sock.sendall(frame)
+        except Exception as exc:
+            self._emit_evt(ws_id, "error", str(exc))
+
+    def send_binary(self, ws_id: int, raw_bytes: bytes) -> None:
+        with self._state_lock:
+            sock = self._sock
+            cur_id = self._ws_id
+        if sock is None or cur_id != ws_id:
+            return
+        try:
+            frame = self._make_frame(raw_bytes, 0x2)
+            with self._tx_lock:
+                sock.sendall(frame)
+        except Exception as exc:
+            self._emit_evt(ws_id, "error", str(exc))
+
+
+def _handle_usb_ota_req(req: Dict[str, Any], send_json_fn: Callable[[Dict[str, Any]], None]) -> None:
+    req_id = int(req.get("id", 0))
+    url = str(req.get("url") or "").strip()
+    headers = req.get("headers") if isinstance(req.get("headers"), dict) else {}
+    body_str = str(req.get("body") or "{}")
+
+    def _run() -> None:
+        status = 0
+        resp_body = ""
+        err_msg = ""
+        try:
+            h_clean = {str(k): str(v) for k, v in headers.items() if k and v is not None}
+            r = urllib.request.Request(
+                url,
+                data=body_str.encode("utf-8"),
+                headers=h_clean,
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=9.0) as resp:
+                status = int(resp.status)
+                resp_body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            err_msg = f"HTTP {exc.code}"
+        except Exception as exc:
+            err_msg = str(exc)
+
+        try:
+            send_json_fn({
+                "type": "xz_ota_resp",
+                "id": req_id,
+                "status": status,
+                "body": resp_body,
+                "error": err_msg[:90],
+            })
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
 
 class GlamorPcBridge:
     def __init__(
@@ -2570,6 +3239,137 @@ class GlamorPcBridge:
         self._serial_connected = False
         self._wifi_connected = False
         self._threads: List[threading.Thread] = []
+
+        self._auto_sync_wifi = True
+        self._wifi_sync_req_lock = threading.Lock()
+        self._wifi_sync_req: Optional[Dict[str, Any]] = None
+        self._last_auto_sync_ts = 0.0
+
+        self._usb_net_enabled = True
+        self._usb_net_prefer = True
+        self._serial_tx_lock = threading.Lock()
+        self._usb_ws_proxy: Optional[_UsbXiaoZhiWsProxy] = None
+
+        self._status_outbox_lock = threading.Lock()
+        self._status_outbox: collections.deque[Dict[str, Any]] = collections.deque(maxlen=24)
+        self._mcp_resp_lock = threading.Lock()
+        self._serial_resp_outbox: collections.deque[Dict[str, Any]] = collections.deque(maxlen=16)
+        self._wifi_resp_outbox: collections.deque[Dict[str, Any]] = collections.deque(maxlen=16)
+        self._inflight_reqs = 0
+        self._overlay: Any = None
+        try:
+            from .task_overlay import GlamTaskOverlay
+
+            self._overlay = GlamTaskOverlay(on_cancel=self.executor.request_cancel)
+        except Exception:
+            self._overlay = None
+        if hasattr(self.executor, "task_manager"):
+            self.executor.task_manager.subscribe(self._on_task_status_update)
+
+    def attach_tk_root(self, root: Any) -> None:
+        if self._overlay is not None:
+            self._overlay.attach_tk_root(root)
+
+    def _on_task_status_update(self, snap: Dict[str, Any]) -> None:
+        if self._overlay is not None:
+            try:
+                self._overlay.update_state(snap)
+            except Exception:
+                pass
+        if hasattr(self.executor, "task_manager"):
+            payload = self.executor.task_manager.to_wire_payload(snap)
+            st = str(payload.get("state") or "")
+            tid = int(payload.get("task_id") or 0)
+            with self._status_outbox_lock:
+                # Coalesce consecutive running updates for the same task, but never drop phase/terminal states
+                if (
+                    st == "running"
+                    and self._status_outbox
+                    and self._status_outbox[-1].get("state") == "running"
+                    and int(self._status_outbox[-1].get("task_id") or 0) == tid
+                ):
+                    self._status_outbox[-1] = payload
+                else:
+                    self._status_outbox.append(payload)
+
+    def set_auto_sync_wifi(self, enabled: bool) -> None:
+        self._auto_sync_wifi = bool(enabled)
+
+    def set_usb_net(self, enabled: bool, prefer: bool = True) -> None:
+        self._usb_net_enabled = bool(enabled)
+        self._usb_net_prefer = bool(prefer)
+        if not self._usb_net_enabled and self._usb_ws_proxy is not None:
+            self._usb_ws_proxy.close()
+
+    def _serial_write_json(self, ser: Any, obj: Dict[str, Any]) -> None:
+        wire = ("\n" + json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._serial_tx_lock:
+            ser.write(wire)
+            ser.flush()
+
+    def request_wifi_sync(self, force: bool = True) -> Tuple[bool, str]:
+        if not self._serial_connected:
+            return False, "USB 串口未连接，请先插线并确认端口已连通"
+        info = get_pc_current_wifi()
+        valid, err_msg = _validate_pc_wifi_for_esp32(info)
+        if not valid:
+            self._log(f"[PC桥接:USB] {err_msg}", "warn")
+            return False, err_msg
+        ssid = str(info["ssid"])
+        payload = {
+            "type": "wifi_sync",
+            "ssid": ssid,
+            "pass": str(info.get("password") or ""),
+            "force": bool(force),
+        }
+        with self._wifi_sync_req_lock:
+            self._wifi_sync_req = payload
+        self._log(f"[PC桥接:USB] 正在同步电脑 Wi-Fi「{ssid}」到设备...", "cmd")
+        return True, f"已请求同步 Wi-Fi「{ssid}」"
+
+    def _pop_wifi_sync_req(self) -> Optional[Dict[str, Any]]:
+        with self._wifi_sync_req_lock:
+            p = self._wifi_sync_req
+            self._wifi_sync_req = None
+            return p
+
+    def _pop_pending_statuses(self) -> List[Dict[str, Any]]:
+        with self._status_outbox_lock:
+            if not self._status_outbox:
+                return []
+            items = list(self._status_outbox)
+            self._status_outbox.clear()
+            return items
+
+    def _dispatch_request_async(self, req: Dict[str, Any], channel: str, outbox: collections.deque[Dict[str, Any]]) -> None:
+        with self._mcp_resp_lock:
+            self._inflight_reqs += 1
+
+        def _run() -> None:
+            try:
+                resp = self._handle_request(req, channel)
+            except Exception as exc:
+                resp = {
+                    "type": "pc_mcp_resp",
+                    "id": int(req.get("id", 0)),
+                    "ok": False,
+                    "result": f"执行异常: {exc}",
+                }
+            finally:
+                with self._mcp_resp_lock:
+                    self._inflight_reqs = max(0, self._inflight_reqs - 1)
+            with self._mcp_resp_lock:
+                outbox.append(resp)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _pop_pending_resps(self, outbox: collections.deque[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        with self._mcp_resp_lock:
+            if not outbox:
+                return []
+            items = list(outbox)
+            outbox.clear()
+            return items
 
     def is_running(self) -> bool:
         return self._running
@@ -2619,6 +3419,14 @@ class GlamorPcBridge:
 
         self._emit_status()
         self._log(f"[PC桥接] 已启动 (模式={self._mode}, 串口={self._port or '自动'}, Wi-Fi={self._wifi_ip or '未填'})", "cmd")
+        _UIA_WORKER.warmup()
+
+    def close_overlay(self) -> None:
+        if self._overlay is not None:
+            try:
+                self._overlay.close()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         self._running = False
@@ -2704,46 +3512,137 @@ class GlamorPcBridge:
                 continue
 
             try:
-                with SerialLink(port, baud=self._baud, timeout=0.2) as ser:
+                with SerialLink(port, baud=self._baud, timeout=0.02) as ser:
                     self._port = port
                     self._serial_connected = True
                     self._emit_status()
                     last_err_msg = ""
-                    ser.write(b'\n{"type":"pc_hello"}\n')
-                    ser.flush()
+
+                    def _send_usb_json(payload: Dict[str, Any]) -> None:
+                        self._serial_write_json(ser, payload)
+
+                    ws_proxy = _UsbXiaoZhiWsProxy(_send_usb_json, log_fn=self._log)
+                    self._usb_ws_proxy = ws_proxy
+
+                    self._serial_write_json(
+                        ser,
+                        {
+                            "type": "pc_hello",
+                            "usb_net": self._usb_net_enabled,
+                            "usb_net_prefer": self._usb_net_prefer,
+                        },
+                    )
                     last_hb = time.monotonic()
 
-                    while self._running and not self._serial_paused.is_set():
-                        now = time.monotonic()
-                        if now - last_hb >= 3.0:
-                            ser.write(b'{"type":"pc_hb"}\n')
-                            ser.flush()
-                            last_hb = now
+                    try:
+                        while self._running and not self._serial_paused.is_set():
+                            now = time.monotonic()
+                            if now - last_hb >= 3.0:
+                                self._serial_write_json(
+                                    ser,
+                                    {
+                                        "type": "pc_hb",
+                                        "usb_net": self._usb_net_enabled,
+                                        "usb_net_prefer": self._usb_net_prefer,
+                                    },
+                                )
+                                last_hb = now
 
-                        raw = ser.readline()
-                        if not raw:
-                            continue
-                        line = raw.decode("utf-8", errors="replace").strip()
-                        if not line:
-                            continue
-                        # Extract JSON object even if preceded by ESP-IDF log prefix
-                        idx = line.find('{"type":')
-                        if idx < 0:
-                            continue
-                        try:
-                            obj = json.loads(line[idx:])
-                        except Exception:
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        if obj.get("type") == "pc_mcp_req":
-                            req_id = int(obj.get("id", 0))
-                            if not self._claim_req_id(req_id):
+                            for pending_st in self._pop_pending_statuses():
+                                self._serial_write_json(ser, pending_st)
+
+                            for pending_resp in self._pop_pending_resps(self._serial_resp_outbox):
+                                self._serial_write_json(ser, pending_resp)
+
+                            pending_wifi = self._pop_wifi_sync_req()
+                            if pending_wifi is not None:
+                                self._serial_write_json(ser, pending_wifi)
+
+                            raw = ser.readline()
+                            if not raw:
                                 continue
-                            resp = self._handle_request(obj, "USB")
-                            out = ("\n" + json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                            ser.write(out)
-                            ser.flush()
+                            line = raw.decode("utf-8", errors="replace").strip()
+                            if not line:
+                                continue
+                            # Extract JSON object even if preceded by ESP-IDF log prefix
+                            idx = line.find('{"type":')
+                            if idx < 0:
+                                continue
+                            try:
+                                obj = json.loads(line[idx:])
+                            except Exception:
+                                continue
+                            if not isinstance(obj, dict):
+                                continue
+                            msg_type = obj.get("type")
+                            if msg_type == "xz_ws_tx_bin":
+                                ws_id = int(obj.get("id", 0))
+                                b64 = str(obj.get("b64") or "")
+                                if b64:
+                                    try:
+                                        ws_proxy.send_binary(ws_id, base64.b64decode(b64))
+                                    except Exception:
+                                        pass
+                                continue
+                            if msg_type == "xz_ws_tx_txt":
+                                ws_proxy.send_text(int(obj.get("id", 0)), str(obj.get("data") or ""))
+                                continue
+                            if msg_type == "xz_ws_open":
+                                ws_id = int(obj.get("id", 0))
+                                url = str(obj.get("url") or "")
+                                hdrs = obj.get("headers") if isinstance(obj.get("headers"), dict) else {}
+                                ws_proxy.open(ws_id, url, hdrs)
+                                continue
+                            if msg_type == "xz_ws_close":
+                                ws_proxy.close(int(obj.get("id", 0)))
+                                continue
+                            if msg_type == "xz_ota_req":
+                                _handle_usb_ota_req(obj, _send_usb_json)
+                                continue
+                            if msg_type == "pc_hello_ack":
+                                w_ok = bool(obj.get("wifi_ok"))
+                                w_ssid = str(obj.get("wifi_ssid") or "")
+                                w_ip = str(obj.get("wifi_ip") or "")
+                                u_net = bool(obj.get("usb_net"))
+                                if w_ok:
+                                    self._log(f"[PC桥接:USB] 设备已握手 (Wi-Fi: {w_ssid or '已连'}, IP: {w_ip}, USB共享网络: {'开' if (u_net or self._usb_net_enabled) else '关'})", "ok")
+                                elif self._usb_net_enabled:
+                                    self._log("[PC桥接:USB] 设备已握手，当前未连 Wi-Fi，已启用 USB 共享电脑网络通道", "ok")
+                                else:
+                                    self._log("[PC桥接:USB] 设备已握手，当前未连接 Wi-Fi", "warn")
+                                if (not w_ok) and self._auto_sync_wifi and (time.monotonic() - self._last_auto_sync_ts > 15.0):
+                                    self._last_auto_sync_ts = time.monotonic()
+                                    info = get_pc_current_wifi()
+                                    valid, err_msg = _validate_pc_wifi_for_esp32(info)
+                                    if valid:
+                                        ssid = str(info["ssid"])
+                                        sync_msg = {
+                                            "type": "wifi_sync",
+                                            "ssid": ssid,
+                                            "pass": str(info.get("password") or ""),
+                                            "force": False,
+                                        }
+                                        self._serial_write_json(ser, sync_msg)
+                                        self._log(f"[PC桥接:USB] 检测到设备未联网，已自动同步电脑 Wi-Fi: {ssid}", "ok")
+                                    elif not self._usb_net_enabled:
+                                        self._log(f"[PC桥接:USB] 自动同步电脑 Wi-Fi 跳过: {err_msg}", "warn")
+                                continue
+                            if msg_type == "wifi_sync_ack":
+                                self._log(f"[PC桥接:USB] 设备已接收 Wi-Fi 同步 ({obj.get('ssid', '')})，正在连接...", "ok")
+                                continue
+                            if msg_type == "pc_task_cancel":
+                                self.executor.request_cancel()
+                                self._log("[PC桥接:USB] 收到设备端中止任务指令", "warn")
+                                continue
+                            if msg_type == "pc_mcp_req":
+                                req_id = int(obj.get("id", 0))
+                                if not self._claim_req_id(req_id):
+                                    continue
+                                self._dispatch_request_async(obj, "USB", self._serial_resp_outbox)
+                    finally:
+                        ws_proxy.close()
+                        if self._usb_ws_proxy is ws_proxy:
+                            self._usb_ws_proxy = None
             except Exception as exc:
                 self._serial_connected = False
                 self._emit_status()
@@ -2818,24 +3717,53 @@ class GlamorPcBridge:
 
                 if raw.startswith("{"):
                     obj = json.loads(raw)
-                    if isinstance(obj, dict) and obj.get("type") == "pc_mcp_req":
+                    if isinstance(obj, dict) and obj.get("type") == "pc_task_cancel":
+                        self.executor.request_cancel()
+                        self._log("[PC桥接:Wi-Fi] 收到设备端中止任务指令", "warn")
+                    elif isinstance(obj, dict) and obj.get("type") == "pc_mcp_req":
                         req_id = int(obj.get("id", 0))
                         if self._claim_req_id(req_id):
-                            resp_obj = self._handle_request(obj, "Wi-Fi")
-                            body = json.dumps(resp_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                            conn.request(
-                                "POST",
-                                "/api/pc_mcp/reply",
-                                body=body,
-                                headers={
-                                    "Content-Type": "application/json; charset=utf-8",
-                                    "Connection": "keep-alive",
-                                },
-                            )
-                            r2 = conn.getresponse()
-                            r2.read()
-                        continue
-                time.sleep(0.75)
+                            self._dispatch_request_async(obj, "Wi-Fi", self._wifi_resp_outbox)
+
+                flushed_any = False
+                for pending_st in self._pop_pending_statuses():
+                    st_body = json.dumps(pending_st, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/api/pc_mcp/reply",
+                        body=st_body,
+                        headers={
+                            "Content-Type": "application/json; charset=utf-8",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    r_st = conn.getresponse()
+                    r_st.read()
+                    flushed_any = True
+
+                for pending_resp in self._pop_pending_resps(self._wifi_resp_outbox):
+                    body = json.dumps(pending_resp, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/api/pc_mcp/reply",
+                        body=body,
+                        headers={
+                            "Content-Type": "application/json; charset=utf-8",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    r2 = conn.getresponse()
+                    r2.read()
+                    flushed_any = True
+
+                if flushed_any:
+                    continue
+
+                is_task_busy = bool(
+                    self._inflight_reqs > 0
+                    or (hasattr(self.executor, "task_manager") and self.executor.task_manager.get_snapshot().get("running"))
+                )
+                time.sleep(0.06 if is_task_busy else 0.70)
             except Exception as exc:
                 _close_conn()
                 self._wifi_connected = False

@@ -64,11 +64,17 @@ from glam_sdk.pc_agent import (  # noqa: E402
     ExternalMcpManager,
     GlamorPcBridge,
     PcToolExecutor,
+    sync_pc_wifi_over_serial,
 )
 from glam_sdk.vision_agent import (  # noqa: E402
     AI_PROVIDER_PRESETS,
     DEFAULT_AI_AGENT_CONFIG,
     test_ai_connection,
+)
+from glam_sdk.sw_agent import (  # noqa: E402
+    get_solidworks_backend_info,
+    get_solidworks_skill_info,
+    get_sw_session_snapshot,
 )
 
 try:
@@ -287,6 +293,8 @@ class GlamStudioApp:
         # PC Control Bridge tab variables
         self.var_pc_mode_label = tk.StringVar(value="自动双通道 (USB + Wi-Fi)")
         self.var_pc_autostart = tk.BooleanVar(value=bool(self.cfg.get("pc_autostart", False)))
+        self.var_pc_auto_wifi = tk.BooleanVar(value=bool(self.cfg.get("pc_auto_wifi", True)))
+        self.var_pc_usb_net = tk.BooleanVar(value=bool(self.cfg.get("pc_usb_net", True)))
         self.var_pc_status = tk.StringVar(value="未启动")
         self.var_perm_app = tk.BooleanVar(value=bool(self.cfg.get("perm_app", True)))
         self.var_perm_input = tk.BooleanVar(value=bool(self.cfg.get("perm_input", True)))
@@ -294,6 +302,7 @@ class GlamStudioApp:
         self.var_perm_shell = tk.BooleanVar(value=bool(self.cfg.get("perm_shell", True)))
         self._ext_mcp_json = str(self.cfg.get("mcp_servers_json") or DEFAULT_MCP_SERVERS_JSON)
         self._pc_event_details: Dict[str, str] = {}
+        self.var_sw_goal = tk.StringVar(value="")
 
         ai_cfg = dict(DEFAULT_AI_AGENT_CONFIG)
         if isinstance(self.cfg.get("ai_agent_cfg"), dict):
@@ -318,6 +327,9 @@ class GlamStudioApp:
             on_event=lambda ev: self.root.after(0, lambda e=ev: self._on_pc_bridge_event(e)),
             on_status=lambda text, active: self.root.after(0, lambda t=text, a=active: self._on_pc_bridge_status(t, a)),
         )
+        self.pc_bridge.attach_tk_root(self.root)
+        self.pc_bridge.set_auto_sync_wifi(bool(self.var_pc_auto_wifi.get()))
+        self.pc_bridge.set_usb_net(bool(self.var_pc_usb_net.get()), prefer=True)
         saved_mode = self.cfg.get("pc_mode", "auto")
         mode_labels = {
             "auto": "自动双通道 (USB + Wi-Fi)",
@@ -402,6 +414,8 @@ class GlamStudioApp:
             "sd_drive": self.var_sd_drive.get().strip(),
             "pc_mode": self._pc_mode_key(),
             "pc_autostart": bool(self.var_pc_autostart.get()),
+            "pc_auto_wifi": bool(self.var_pc_auto_wifi.get()),
+            "pc_usb_net": bool(self.var_pc_usb_net.get()),
             "perm_app": bool(self.var_perm_app.get()),
             "perm_input": bool(self.var_perm_input.get()),
             "perm_file": bool(self.var_perm_file.get()),
@@ -423,6 +437,7 @@ class GlamStudioApp:
                 pass
         try:
             self.pc_bridge.stop()
+            self.pc_bridge.close_overlay()
             self.ext_mcp.stop_all()
         except Exception:
             pass
@@ -1151,6 +1166,15 @@ class GlamStudioApp:
         self.btn_pc_toggle.pack(side="left", padx=(0, 10))
 
         ttk.Checkbutton(bar, text="自启动", variable=self.var_pc_autostart, command=self._save_config).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Checkbutton(
+            bar, text="插线自动同步Wi-Fi", variable=self.var_pc_auto_wifi, command=self._on_toggle_auto_wifi
+        ).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            bar, text="USB 共享电脑网络", variable=self.var_pc_usb_net, command=self._on_toggle_usb_net
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="同步电脑 Wi-Fi", command=self._action_sync_pc_wifi, style="Secondary.TButton").pack(
             side="left"
         )
 
@@ -1338,6 +1362,112 @@ class GlamStudioApp:
         ttk.Button(mbtns, text="恢复模板", command=self._reset_ext_mcp_template, style="Secondary.TButton").pack(
             side="right"
         )
+
+        # Sub-tab 3: SolidWorks Step-by-Step CAD Checklist Panel
+        sw_tab = ttk.Frame(left_nb, style="Card.TFrame", padding=10)
+        left_nb.add(sw_tab, text=" SolidWorks 分步建模 ")
+
+        sw_hdr = ttk.Frame(sw_tab, style="Card.TFrame")
+        sw_hdr.pack(fill="x", pady=(0, 6))
+        sw_skill = get_solidworks_backend_info()
+        sw_badge_txt = f"Skill: {sw_skill['name']} ({sw_skill['source']})" if sw_skill.get("loaded") else "Skill: 内置规则"
+        tk.Label(
+            sw_hdr,
+            text=f" {sw_badge_txt} ",
+            bg="#0F3A3D" if sw_skill.get("loaded") else "#1E293B",
+            fg="#5EEAD4" if sw_skill.get("loaded") else TEXT_SEC,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 6))
+        pycom_ok = bool(sw_skill.get("pycom_ready"))
+        tk.Label(
+            sw_hdr,
+            text=" PyCOM: 原生就绪 " if pycom_ok else " PyCOM: 回退VBS ",
+            bg="#0F3A3D" if pycom_ok else "#3B2F1E",
+            fg="#5EEAD4" if pycom_ok else "#FCD34D",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+        self.lbl_sw_plan_status = ttk.Label(sw_hdr, text="当前计划: 无", style="Field.TLabel")
+        self.lbl_sw_plan_status.pack(side="left", fill="x", expand=True)
+
+        sw_goal_row = ttk.Frame(sw_tab, style="Card.TFrame")
+        sw_goal_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(sw_goal_row, text="需求/修改:", style="Field.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Entry(sw_goal_row, textvariable=self.var_sw_goal).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(
+            sw_goal_row,
+            text="拆解计划",
+            command=lambda: self._run_sw_action("plan", need_goal=True),
+            style="Accent.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            sw_goal_row,
+            text="修改当前步",
+            command=lambda: self._run_sw_action("step_revise", need_goal=True),
+            style="Secondary.TButton",
+        ).pack(side="left")
+
+        sw_btn_row = ttk.Frame(sw_tab, style="Card.TFrame")
+        sw_btn_row.pack(fill="x", pady=(0, 6))
+        ttk.Button(
+            sw_btn_row,
+            text="体检模型",
+            command=lambda: self._run_sw_action("inspect"),
+            style="Secondary.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            sw_btn_row,
+            text="执行下一步",
+            command=lambda: self._run_sw_action("step_next"),
+            style="Accent.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            sw_btn_row,
+            text="撤回上一步",
+            command=lambda: self._run_sw_action("step_undo"),
+            style="Danger.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            sw_btn_row,
+            text="质量属性",
+            command=lambda: self._run_sw_action("mass_props"),
+            style="Secondary.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            sw_btn_row,
+            text="语义边线",
+            command=lambda: self._run_sw_action("inspect_edges"),
+            style="Secondary.TButton",
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            sw_btn_row,
+            text="清空计划",
+            command=lambda: self._run_sw_action("clear_plan"),
+            style="Secondary.TButton",
+        ).pack(side="right")
+
+        sw_tree_wrap = ttk.Frame(sw_tab, style="Card.TFrame")
+        sw_tree_wrap.pack(fill="both", expand=True)
+        sw_cols = ("idx", "status", "title", "type", "spec")
+        self.tree_sw_steps = ttk.Treeview(sw_tree_wrap, columns=sw_cols, show="headings", selectmode="browse", height=6)
+        self.tree_sw_steps.heading("idx", text="#")
+        self.tree_sw_steps.heading("status", text="状态")
+        self.tree_sw_steps.heading("title", text="步骤名称")
+        self.tree_sw_steps.heading("type", text="特征")
+        self.tree_sw_steps.heading("spec", text="规格参数 (mm)")
+        self.tree_sw_steps.column("idx", width=28, anchor="center")
+        self.tree_sw_steps.column("status", width=48, anchor="center")
+        self.tree_sw_steps.column("title", width=115)
+        self.tree_sw_steps.column("type", width=85)
+        self.tree_sw_steps.column("spec", width=220)
+        sw_sb = ttk.Scrollbar(sw_tree_wrap, orient="vertical", command=self.tree_sw_steps.yview)
+        self.tree_sw_steps.configure(yscrollcommand=sw_sb.set)
+        sw_sb.pack(side="right", fill="y")
+        self.tree_sw_steps.pack(side="left", fill="both", expand=True)
+        self._refresh_sw_plan_view()
 
         # Right Column: Live XiaoZhi MCP Call Monitor & Voice Prompt Guide
         right_outer, right = self._card(self.tab_pc, "小智 PC MCP 实时指令监控 & 语音口令指南")
@@ -2243,6 +2373,33 @@ class GlamStudioApp:
         self.pc_executor.set_ai_agent_config(self._collect_ai_agent_cfg())
         self._save_config()
 
+    def _on_toggle_auto_wifi(self) -> None:
+        self.pc_bridge.set_auto_sync_wifi(bool(self.var_pc_auto_wifi.get()))
+        self._save_config()
+
+    def _on_toggle_usb_net(self) -> None:
+        self.pc_bridge.set_usb_net(bool(self.var_pc_usb_net.get()), prefer=True)
+        self._save_config()
+
+    def _action_sync_pc_wifi(self) -> None:
+        port = self.var_serial_port.get().strip()
+        try:
+            baud = int(self.var_serial_baud.get().strip() or "115200")
+        except ValueError:
+            baud = 115200
+
+        def task() -> None:
+            if self.pc_bridge.is_running():
+                ok, msg = self.pc_bridge.request_wifi_sync(force=True)
+            else:
+                ok, msg = sync_pc_wifi_over_serial(port=port, baud=baud, force=True, log_cb=self._log)
+            if ok:
+                self.root.after(0, lambda m=msg: messagebox.showinfo("Wi-Fi 同步", m, parent=self.root))
+            else:
+                self.root.after(0, lambda m=msg: messagebox.showwarning("Wi-Fi 同步提示", m, parent=self.root))
+
+        self._run_bg(task)
+
     def _toggle_pc_bridge(self) -> None:
         if self.pc_bridge.is_running():
             self.pc_bridge.stop()
@@ -2308,6 +2465,59 @@ class GlamStudioApp:
         )
         self._pc_event_details[iid] = detail
         self._set_pc_detail_text(detail)
+        if ev.get("tool") in ("pc.solidworks", "pc.ai_agent"):
+            self._refresh_sw_plan_view()
+
+    def _refresh_sw_plan_view(self) -> None:
+        if not hasattr(self, "tree_sw_steps"):
+            return
+        sess = get_sw_session_snapshot()
+        steps = sess.get("steps") or []
+        for item in self.tree_sw_steps.get_children():
+            self.tree_sw_steps.delete(item)
+        if not steps:
+            self.lbl_sw_plan_status.configure(text="当前计划: 无（输入需求点击「拆解计划」或直接语音指令）")
+            return
+        done_cnt = sum(1 for s in steps if s.get("status") == "done")
+        proj = sess.get("project") or "未命名零件"
+        self.lbl_sw_plan_status.configure(text=f"项目: {proj}  |  进度: {done_cnt}/{len(steps)} 步")
+        next_marked = False
+        for s in steps:
+            stt = str(s.get("status") or "pending")
+            if stt == "done":
+                mark = "[✓]"
+            elif stt == "error":
+                mark = "[!]"
+            elif not next_marked:
+                mark = "[▶]"
+                next_marked = True
+            else:
+                mark = "[ ]"
+            self.tree_sw_steps.insert(
+                "",
+                "end",
+                values=(
+                    s.get("index", ""),
+                    mark,
+                    s.get("title", ""),
+                    s.get("feature_type", ""),
+                    s.get("spec", ""),
+                ),
+            )
+
+    def _run_sw_action(self, action: str, need_goal: bool = False) -> None:
+        args: Dict[str, Any] = {"action": action}
+        if need_goal:
+            goal = self.var_sw_goal.get().strip()
+            if not goal:
+                messagebox.showwarning(
+                    "请输入内容",
+                    "请先在「需求/修改」框填写零件需求或当前步修改要求。",
+                    parent=self.root,
+                )
+                return
+            args["goal"] = goal
+        self._run_pc_self_test("pc.solidworks", args)
 
     def _on_pc_event_selected(self, _e=None) -> None:
         sel = self.tree_pc_events.selection()

@@ -227,14 +227,17 @@ class SerialLink:
         try:
             import serial  # type: ignore
 
-            self._impl = serial.Serial(
-                self.port,
-                baudrate=self.baud,
-                timeout=self.timeout,
-                write_timeout=2.0,
-                dsrdtr=False,
-                rtscts=False,
-            )
+            s = serial.Serial()
+            s.port = self.port
+            s.baudrate = self.baud
+            s.timeout = self.timeout
+            s.write_timeout = 2.0
+            s.dsrdtr = False
+            s.rtscts = False
+            s.dtr = False
+            s.rts = False
+            s.open()
+            self._impl = s
             return self._impl
         except ImportError:
             self._impl = _Win32Serial(self.port, baud=self.baud, timeout=self.timeout)

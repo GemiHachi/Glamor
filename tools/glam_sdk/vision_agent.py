@@ -9,8 +9,13 @@ Anthropic-compatible (Claude) BYOK endpoints using Python stdlib only.
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import re
+import ssl
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -59,15 +64,20 @@ DEFAULT_AI_AGENT_CONFIG: Dict[str, Any] = {
     "api_key": "",
     "model": "deepseek-flash",
     "use_vision": True,
-    "max_steps": 8,
+    "max_steps": 18,
 }
 
 _SYSTEM_PROMPT = (
-    'Windows desktop GUI agent. Reply ONLY a single JSON object (no extra text): '
-    '{"thought":"","action":"click_id|click_norm|type_id|type_text|hotkey|scroll|open_app|open_url|wait|need_confirm|done",'
-    '"id":1,"x":500,"y":500,"button":"left","text":"","press_enter":false,"delta":-5,"summary":""}. '
-    'Prefer click_id/type_id from UIA list; use click_norm(0..1000) for visual targets on screenshot. '
-    'Use need_confirm before irreversible send/delete/payment clicks. Keep summary concise Chinese (<50 chars).'
+    'Windows desktop + PowerShell + SolidWorks hybrid agent. Reply ONLY a single JSON object (no extra text): '
+    '{"thought":"","action":"powershell|click_id|click_norm|type_id|type_text|hotkey|scroll|open_app|open_url|sw_action|wait|need_confirm|done",'
+    '"id":1,"x":500,"y":500,"button":"left","text":"","press_enter":false,"delta":-5,"sw_op":"","sw_params":{},"actions":[],"summary":""}. '
+    'ALWAYS prefer action="powershell" (put PowerShell script in "text") FIRST for files, folders, processes, system info, settings, apps, clipboard, text/data, or automation—it is 10x faster and exact. '
+    'Use click_id/type_id (from UIA list) or click_norm(0..1000) ONLY when visual GUI clicking is truly needed. '
+    'You may batch 2-4 deterministic consecutive steps in "actions":[{...},...] (e.g. click_id + type_text, or hotkey + type_text, or powershell + done) to minimize roundtrips. '
+    'For SolidWorks 3D CAD tasks (box/cylinder/tube/hole/fillet/chamfer/gear/spring/inspect/view/save/export/auto_run), '
+    'prefer action="sw_action" with sw_op & mm sw_params instead of clicking CAD menus; dismiss blocking popups with click_id/click_norm/hotkey. '
+    'Verify outcome visually/via stdout before action="done". '
+    'Use need_confirm before irreversible send/delete/payment actions. Keep summary concise Chinese (<60 chars).'
 )
 
 
@@ -158,21 +168,109 @@ def build_anthropic_payload(
 
 _PREFER_DIRECT = False
 _DEEPSEEK_NO_THINK_OK = True
+_CONN_POOL_LOCK = threading.Lock()
+_CONN_POOL: Dict[Tuple[str, str, int], http.client.HTTPConnection] = {}
+
+
+def _get_pooled_conn(scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+    key = (scheme, host, port)
+    with _CONN_POOL_LOCK:
+        conn = _CONN_POOL.pop(key, None)
+    if conn is not None:
+        conn.timeout = timeout
+        if getattr(conn, "sock", None) is not None:
+            try:
+                conn.sock.settimeout(timeout)
+                return conn
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _return_pooled_conn(scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+    if getattr(conn, "sock", None) is None:
+        return
+    key = (scheme, host, port)
+    with _CONN_POOL_LOCK:
+        old = _CONN_POOL.get(key)
+        _CONN_POOL[key] = conn
+    if old is not None and old is not conn:
+        try:
+            old.close()
+        except Exception:
+            pass
+
+
+def _post_keepalive(url: str, data: bytes, headers: Dict[str, str], timeout: float) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "https").lower()
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        conn = _get_pooled_conn(scheme, host, port, timeout)
+        try:
+            conn.request("POST", path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise VisionApiError(resp.status, raw.decode("utf-8", errors="replace"))
+            conn_hdr = (resp.getheader("Connection") or "").lower()
+            if "close" in conn_hdr:
+                conn.close()
+            else:
+                _return_pooled_conn(scheme, host, port, conn)
+            return raw
+        except VisionApiError:
+            raise
+        except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
+            last_exc = exc
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if attempt == 0:
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _urlopen_smart(url: str, data: bytes, headers: Dict[str, str], timeout: float) -> bytes:
     global _PREFER_DIRECT
-    import http.client
+    has_proxy = bool(urllib.request.getproxies())
+
+    if _PREFER_DIRECT or not has_proxy:
+        try:
+            return _post_keepalive(url, data, headers, timeout)
+        except VisionApiError:
+            raise
+        except (http.client.HTTPException, OSError, ssl.SSLError):
+            if not has_proxy:
+                time.sleep(0.25)
+                return _post_keepalive(url, data, headers, timeout)
 
     def _mk() -> urllib.request.Request:
         return urllib.request.Request(url, data=data, headers=dict(headers), method="POST")
 
-    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for retry in range(2):
         try:
             if _PREFER_DIRECT:
-                with direct_opener.open(_mk(), timeout=timeout) as resp:
-                    return resp.read()
+                return _post_keepalive(url, data, headers, timeout)
             try:
                 with urllib.request.urlopen(_mk(), timeout=timeout) as resp:
                     return resp.read()
@@ -180,14 +278,14 @@ def _urlopen_smart(url: str, data: bytes, headers: Dict[str, str], timeout: floa
                 raise
             except (urllib.error.URLError, http.client.HTTPException, OSError):
                 _PREFER_DIRECT = True
-                with direct_opener.open(_mk(), timeout=timeout) as resp:
-                    return resp.read()
-        except urllib.error.HTTPError:
+                return _post_keepalive(url, data, headers, timeout)
+        except (urllib.error.HTTPError, VisionApiError):
             raise
         except (http.client.HTTPException, OSError):
             if retry == 1:
                 raise
-            time.sleep(0.35)
+            time.sleep(0.25)
+    raise RuntimeError("HTTP request failed")
 
 
 def _call_chat_api(
@@ -219,7 +317,7 @@ def _call_chat_api(
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
-            "Connection": "close",
+            "Connection": "keep-alive",
             "User-Agent": "Glamor/1.0",
         }
     else:
@@ -230,29 +328,35 @@ def _call_chat_api(
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "Connection": "close",
+            "Connection": "keep-alive",
             "User-Agent": "Glamor/1.0",
         }
 
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     try:
         raw = _urlopen_smart(endpoint, body_bytes, headers, timeout=timeout).decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        err_body = ""
-        try:
-            err_body = e.read().decode("utf-8", errors="replace")
-        except Exception:
-            err_body = str(e)
-        if e.code in (400, 422) and "thinking" in payload and "thinking" in err_body.lower():
+    except (urllib.error.HTTPError, VisionApiError) as e:
+        if isinstance(e, VisionApiError):
+            code = e.status
+            err_body = e.body
+        else:
+            code = e.code
+            try:
+                err_body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(e)
+        if code in (400, 422) and "thinking" in payload and "thinking" in err_body.lower():
             _DEEPSEEK_NO_THINK_OK = False
             payload.pop("thinking", None)
             retry_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 raw = _urlopen_smart(endpoint, retry_bytes, headers, timeout=timeout).decode("utf-8", errors="replace")
-            except urllib.error.HTTPError as e2:
+            except (urllib.error.HTTPError, VisionApiError) as e2:
+                if isinstance(e2, VisionApiError):
+                    raise VisionApiError(e2.status, e2.body) from e2
                 raise VisionApiError(e2.code, err_body) from e2
         else:
-            raise VisionApiError(e.code, err_body) from e
+            raise VisionApiError(code, err_body) from e
 
     data = json.loads(raw)
     if api_format == "anthropic":
@@ -359,8 +463,8 @@ class LocalComputerUseAgent:
         progress_cb: Optional[Callable[[int, str], None]] = None,
     ) -> str:
         from .pc_agent import (
+            is_destructive_shell_cmd,
             norm_to_screen_xy,
-            win32_capture_som_jpeg,
             win32_inspect_and_capture_som,
             win32_inspect_ui,
             win32_send_hotkey,
@@ -371,7 +475,7 @@ class LocalComputerUseAgent:
         if not api_key:
             return "未配置本地 AI 视觉代理 API Key。请在电脑端 G'lamor「4. 小智 PC 控制」中填写 DeepSeek / OpenAI / Claude API Key。"
 
-        max_steps = max(1, min(15, int(self.cfg.get("max_steps") or 8)))
+        max_steps = max(1, min(30, int(self.cfg.get("max_steps") or 18)))
         use_vision = bool(self.cfg.get("use_vision", True))
         executor.clear_cancel()
 
@@ -379,7 +483,115 @@ class LocalComputerUseAgent:
         last_action_sig = ""
         repeat_count = 0
 
-        self._log(f"[AI代理] 开始任务(最多{max_steps}步, 视觉={'开' if use_vision else '纯UIA'}): {goal}", "cmd")
+        self._log(f"[AI代理] 开始任务(最多{max_steps}步, 视觉={'开' if use_vision else '纯UIA'}, PowerShell优先): {goal}", "cmd")
+
+        def _run_ps(script_text: str) -> str:
+            ps_cmd = (script_text or "").strip()
+            if not ps_cmd:
+                raise ValueError("powershell 命令为空")
+            if perm_mode != "full" and is_destructive_shell_cmd(ps_cmd):
+                return f"__NEED_CONFIRM__:高危 PowerShell 操作: {ps_cmd[:60]}"
+            ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + ps_cmd
+            kw: Dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 12.0,
+            }
+            if os.name == "nt":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                **kw,
+            )
+            out = (proc.stdout or "").strip()
+            err = (proc.stderr or "").strip()
+            combined = out if not err else (f"{out}\n[stderr] {err}" if out else f"[stderr] {err}")
+            if proc.returncode != 0 and not combined:
+                combined = f"退出码: {proc.returncode}"
+            return (combined or "执行完成(无输出)")[:500]
+
+        def _exec_one(step_num: int, item: Dict[str, Any]) -> Tuple[str, str, bool]:
+            """Execute a single parsed action dict. Returns (status_kind, result_text, needs_fresh_screen)."""
+            act = str(item.get("action") or "").strip().lower()
+            if act == "shell":
+                act = "powershell"
+            thought = str(item.get("thought") or "")[:90]
+            summary = str(item.get("summary") or "").strip()
+
+            if act == "done":
+                return "done", summary or "已完成桌面自动化任务。", False
+            if act == "need_confirm":
+                if perm_mode == "full":
+                    return "skip", "模型请求确认但当前为完全权限，请直接执行", False
+                return "confirm", f"【需要用户确认】{summary or thought}。若确认继续，请直接告诉小智确认执行。", False
+
+            if act == "powershell":
+                ps_text = str(item.get("text") or item.get("command") or "")
+                res = _run_ps(ps_text)
+                if res.startswith("__NEED_CONFIRM__:"):
+                    return "confirm", f"【需要用户确认】{res[17:]}。若确认继续，请直接告诉小智确认执行。", False
+                return "ok", res, False
+            if act == "click_id":
+                res = executor._tool_click_element({"target": str(item.get("id", "")), "button": item.get("button", "left")})
+                time.sleep(0.05)
+                return "ok", res, False
+            if act == "click_norm":
+                px, py = norm_to_screen_xy(float(item.get("x", 500)), float(item.get("y", 500)))
+                res = executor._tool_input_control({"action": "mouse_click", "x": px, "y": py, "button": item.get("button", "left")})
+                time.sleep(0.05)
+                return "ok", res, False
+            if act == "type_id":
+                res = executor._tool_type_element({
+                    "target": str(item.get("id", "")),
+                    "text": str(item.get("text", "")),
+                    "press_enter": bool(item.get("press_enter", False)),
+                })
+                time.sleep(0.05)
+                return "ok", res, False
+            if act == "type_text":
+                txt = str(item.get("text") or "")
+                win32_type_text(txt, press_enter=bool(item.get("press_enter", False)))
+                time.sleep(0.05)
+                return "ok", f"输入 {len(txt)} 字符", False
+            if act == "hotkey":
+                keys = str(item.get("text") or "")
+                win32_send_hotkey(keys)
+                time.sleep(0.05)
+                return "ok", f"热键 {keys}", False
+            if act == "scroll":
+                delta = int(item.get("delta", -5))
+                res = executor._tool_input_control({"action": "mouse_scroll", "scroll": delta})
+                time.sleep(0.04)
+                return "ok", res, False
+            if act == "open_app":
+                res = executor._tool_app_control({"action": "open", "target": str(item.get("text") or "")})
+                time.sleep(0.30)
+                return "ok", res, True
+            if act == "open_url":
+                res = executor._tool_browser_control({"action": "open_url", "target": str(item.get("text") or "")})
+                time.sleep(0.35)
+                return "ok", res, True
+            if act == "sw_action":
+                sw_op = str(item.get("sw_op") or item.get("text") or "inspect").strip()
+                sw_params = item.get("sw_params")
+                sw_args: Dict[str, Any] = dict(sw_params) if isinstance(sw_params, dict) else {}
+                sw_args["action"] = sw_op
+                if sw_op.lower() in ("plan", "ai_model", "auto_run", "auto_execute") and not sw_args.get("goal"):
+                    sw_args["goal"] = str(item.get("text") or goal)
+                if hasattr(executor, "execute_solidworks_sync"):
+                    res = executor.execute_solidworks_sync(sw_args)
+                else:
+                    from .sw_agent import execute_solidworks_action
+
+                    res = execute_solidworks_action(sw_args, ai_cfg=self.cfg, log_cb=self._log_cb)
+                time.sleep(0.15)
+                return "ok", res, False
+            if act == "wait":
+                time.sleep(0.45)
+                return "ok", "等待界面刷新", True
+            return "ok", f"忽略未知动作 {act}", False
 
         for step in range(1, max_steps + 1):
             if executor.check_failsafe():
@@ -391,7 +603,7 @@ class LocalComputerUseAgent:
             if use_vision:
                 try:
                     win_info, elements, img_b64 = win32_inspect_and_capture_som(
-                        max_items=30, max_width=960, quality=68
+                        max_items=28, max_width=840, quality=55
                     )
                     executor._ui_elements_cache = {int(el["id"]): el for el in elements if "id" in el}
                 except Exception as exc:
@@ -399,7 +611,7 @@ class LocalComputerUseAgent:
                     self._log(f"[AI代理] 截屏/UIA采集异常: {exc}", "warn")
             else:
                 try:
-                    win_info, elements = win32_inspect_ui(max_items=30)
+                    win_info, elements = win32_inspect_ui(max_items=28)
                     executor._ui_elements_cache = {int(el["id"]): el for el in elements if "id" in el}
                 except Exception as exc:
                     win_info, elements = {"title": "", "process": "", "sw": 1920, "sh": 1080}, []
@@ -409,7 +621,7 @@ class LocalComputerUseAgent:
                 f"[{el['id']}] {el['name']} ({el['role']}) @norm({el['nx']},{el['ny']})"
                 for el in elements
             ]
-            hist_txt = "\n".join(f"- {h}" for h in history[-5:]) if history else "(无)"
+            hist_txt = "\n".join(f"- {h}" for h in history[-6:]) if history else "(无)"
             user_prompt = (
                 f"用户目标: {goal}\n"
                 f"当前第 {step}/{max_steps} 步\n"
@@ -417,7 +629,7 @@ class LocalComputerUseAgent:
                 f"屏幕 {win_info.get('sw', 1920)}x{win_info.get('sh', 1080)}\n"
                 f"最近执行历史:\n{hist_txt}\n\n"
                 f"当前窗口可交互 UIA 控件 ({len(elements)}个):\n"
-                + ("\n".join(uia_lines) if uia_lines else "(未检测到标准 UIA 控件，可参考截图归一化坐标或使用快捷键/open_app)")
+                + ("\n".join(uia_lines) if uia_lines else "(未检测到标准 UIA 控件，可优先使用 powershell 或快捷键/click_norm)")
             )
 
             try:
@@ -426,7 +638,7 @@ class LocalComputerUseAgent:
                     system_prompt=_SYSTEM_PROMPT,
                     user_text=user_prompt,
                     image_b64=img_b64,
-                    max_tokens=400,
+                    max_tokens=560,
                     timeout=14.0 if img_b64 else 20.0,
                 )
             except Exception as exc:
@@ -442,7 +654,7 @@ class LocalComputerUseAgent:
                             system_prompt=_SYSTEM_PROMPT,
                             user_text=user_prompt,
                             image_b64=None,
-                            max_tokens=400,
+                            max_tokens=560,
                             timeout=18.0,
                         )
                     except Exception as exc2:
@@ -455,72 +667,71 @@ class LocalComputerUseAgent:
             except Exception as exc:
                 return f"AI 代理第 {step} 步解析失败: {exc}"
 
-            act = str(cmd.get("action") or "").strip().lower()
-            thought = str(cmd.get("thought") or "")[:90]
-            summary = str(cmd.get("summary") or "").strip()
-            self._log(f"[AI代理 #{step}] {act}: {thought}", "cmd")
-            if progress_cb:
-                progress_cb(step, f"{act}: {thought[:32]}")
+            raw_batch = cmd.get("actions")
+            if isinstance(raw_batch, list) and len(raw_batch) > 0:
+                batch_items: List[Dict[str, Any]] = [x for x in raw_batch[:4] if isinstance(x, dict)]
+                if not batch_items:
+                    batch_items = [cmd]
+            else:
+                batch_items = [cmd]
 
-            if act == "done":
-                return summary or "已完成桌面自动化任务。"
+            top_thought = str(cmd.get("thought") or "")[:90]
+            top_summary = str(cmd.get("summary") or "").strip()
 
-            if act == "need_confirm":
-                if perm_mode == "full":
-                    history.append(f"step{step}: 模型请求确认但当前为完全权限，请直接执行或改用具体点击")
-                    continue
-                return f"【需要用户确认】{summary or thought}。若确认继续，请直接告诉小智确认执行。"
-
-            sig = f"{act}:{cmd.get('id')}:{cmd.get('x')}:{cmd.get('y')}:{cmd.get('text')}"
+            # Repeat detection on whole batch signature
+            sig_parts = []
+            for it in batch_items:
+                it_act = str(it.get("action") or "").strip().lower()
+                sw_sig = f":{it.get('sw_op')}:{json.dumps(it.get('sw_params') or {}, sort_keys=True, ensure_ascii=False)}" if it_act == "sw_action" else ""
+                sig_parts.append(f"{it_act}:{it.get('id')}:{it.get('x')}:{it.get('y')}:{it.get('text')}{sw_sig}")
+            sig = "|".join(sig_parts)
             if sig == last_action_sig:
                 repeat_count += 1
                 if repeat_count >= 2:
-                    return f"AI 代理检测到连续重复动作({act})无进展，已提前中止。当前窗口: {win_info.get('title', '')}"
+                    return f"AI 代理检测到连续重复动作({sig_parts[0].split(':')[0]})无进展，已提前中止。当前窗口: {win_info.get('title', '')}"
             else:
                 last_action_sig = sig
                 repeat_count = 0
 
-            if executor.check_failsafe():
-                return "AI 桌面任务已紧急停止。"
+            for b_idx, item in enumerate(batch_items):
+                if executor.check_failsafe():
+                    return "AI 桌面任务已紧急停止。"
+                act = str(item.get("action") or "").strip().lower()
+                if act == "shell":
+                    act = "powershell"
+                if not item.get("summary") and top_summary:
+                    item = dict(item, summary=top_summary)
+                if not item.get("thought") and top_thought:
+                    item = dict(item, thought=top_thought)
 
-            try:
-                if act == "click_id":
-                    res = executor._tool_click_element({"target": str(cmd.get("id", "")), "button": cmd.get("button", "left")})
-                elif act == "click_norm":
-                    px, py = norm_to_screen_xy(float(cmd.get("x", 500)), float(cmd.get("y", 500)))
-                    res = executor._tool_input_control({"action": "mouse_click", "x": px, "y": py, "button": cmd.get("button", "left")})
-                elif act == "type_id":
-                    res = executor._tool_type_element({
-                        "target": str(cmd.get("id", "")),
-                        "text": str(cmd.get("text", "")),
-                        "press_enter": bool(cmd.get("press_enter", False)),
-                    })
-                elif act == "type_text":
-                    txt = str(cmd.get("text") or "")
-                    win32_type_text(txt, press_enter=bool(cmd.get("press_enter", False)))
-                    res = f"输入 {len(txt)} 字符"
-                elif act == "hotkey":
-                    keys = str(cmd.get("text") or "")
-                    win32_send_hotkey(keys)
-                    res = f"热键 {keys}"
-                elif act == "scroll":
-                    delta = int(cmd.get("delta", -5))
-                    res = executor._tool_input_control({"action": "mouse_scroll", "scroll": delta})
-                elif act == "open_app":
-                    res = executor._tool_app_control({"action": "open", "target": str(cmd.get("text") or "")})
-                    time.sleep(0.5)
-                elif act == "open_url":
-                    res = executor._tool_browser_control({"action": "open_url", "target": str(cmd.get("text") or "")})
-                    time.sleep(0.6)
-                elif act == "wait":
-                    time.sleep(0.9)
-                    res = "等待界面刷新"
-                else:
-                    res = f"忽略未知动作 {act}"
-                history.append(f"step{step} {act} -> {res[:80]}")
-            except Exception as exc:
-                history.append(f"step{step} {act} 失败 -> {exc}")
+                item_thought = str(item.get("thought") or top_thought)[:60]
+                self._log(f"[AI代理 #{step}.{b_idx + 1}] {act}: {item_thought}", "cmd")
+                if progress_cb:
+                    progress_cb(step, f"执行 {act}: {item_thought[:32]}")
 
-            time.sleep(0.28)
+                try:
+                    kind, res, need_refresh = _exec_one(step, item)
+                except Exception as exc:
+                    err_msg = str(exc)
+                    history.append(f"step{step} {act} 失败 -> {err_msg}")
+                    if progress_cb:
+                        progress_cb(step, f"失败 {act}: {err_msg[:36]}")
+                    break
+
+                if kind == "done":
+                    if progress_cb:
+                        progress_cb(step, f"[看屏验收] {res}")
+                    return res
+                if kind == "confirm":
+                    return res
+                if kind == "skip":
+                    history.append(f"step{step}: {res}")
+                    continue
+
+                history.append(f"step{step} {act} -> {res[:120]}")
+                if progress_cb:
+                    progress_cb(step, f"完成 {act}: {res[:42]}")
+                if need_refresh:
+                    break
 
         return f"已完成 {max_steps} 步桌面操作（{history[-1] if history else '已执行'}），如需继续请告诉我。"

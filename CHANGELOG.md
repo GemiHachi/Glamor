@@ -1,7 +1,28 @@
 # G'lamor 更新日志 (Changelog)
 
-> 本文档记录 **G'lamor**（G'lam OS 官方零环境开发控制器 & PC 端协同中心）相对于上一版本（`f5a59f8` / `v1.0.0`）的核心更新内容。  
-> 本次升级将 G'lamor 从纯粹的 `.gla` C/ELF 应用打包装机工具，正式扩展为 **小智 AI 的 Windows 桌面桥接、视觉 Computer Use、外部 MCP 网关与 SolidWorks 2025 3D CAD 自动化工作台**。
+> 本文档记录 **G'lamor**（G'lam OS 官方零环境开发控制器 & PC 端协同中心）相对于上一版本（`61593fb` / `v1.1.0`）的核心更新内容。  
+> 本次升级重点解决 **Computer Use 速度慢、PowerShell 门槛高、长任务状态回传阻塞、USB 串口复位/Wi-Fi 同步异常**，并大幅强化 **SolidWorks 2025 原生建模引擎与双端进度同步**。
+
+---
+
+## v1.2.0（2026-11-30）— PowerShell 优先与 CU 极速引擎、非阻塞强回传、USB 隧道与 SolidWorks `sw_core` 重构（对比 `v1.1.0 / 61593fb`）
+
+### 一、对比上一版本（`v1.1.0 / 61593fb`）重点解决的问题
+1. **解决电脑操控慢与误用 CU 问题：PowerShell 优先 + 风险分级（`pc_agent.py` / `vision_agent.py`）**：
+   - 新增 `is_destructive_shell_cmd()` 精细风险分级：常规查询、文件读取、应用与系统程序化操作通过 `L2` 立即放行，不再每条 `shell` 均弹出二次口头确认，仅删除/格式化/强杀/关机等高危指令保留 `L3` 确认门控；超过 `1.2s` 的慢速命令自动接入 `PcTaskManager` 异步跟踪。
+   - 在 `LocalComputerUseAgent` 内部同样引入 `action="powershell"` 优先提示与执行器，能用命令行完成的任务不再低效模拟鼠标点击。
+2. **全面强化 Computer Use（CU）执行速度（`vision_agent.py` / `pc_agent.py`）**：
+   - 将每步 API 请求由 `Connection: close` 改为线程安全的 **HTTP Keep-Alive 连接池**，消除多步操作重复 TCP+TLS 握手开销。
+   - 支持单回合 `"actions": [...]` 最多 4 步批量动作执行，成倍降低 VLM 往返次数。
+   - 优化 `_PersistentUiaWorker`：UIA 遍历预算由 `650ms` 降至 `320ms`，图像缩放插值改为 `Bilinear`（`max_width=840, quality=55`），并在 `GlamorPcBridge.start()` 时后台预编译预热，消除首次调用冷启动卡顿，移除每步固定长休眠。
+3. **加大实时状态回传力度，修复长任务阻塞通道（`pc_agent.py` / `task_orchestrator.py` / `task_overlay.py`）**：
+   - 修复旧版 `GlamorPcBridge` 同步阻塞等待 `pc_mcp_req` 期间无法向 ESP32 发出中间进度的缺陷：将请求派发改为异步线程池（`_dispatch_request_async`），并将单槽状态替换为 `collections.deque` 状态出站队列（合并连续 `running` 状态且绝不丢失阶段/终态），USB 串口读超时缩至 `20ms`、Wi-Fi 忙轮询缩至 `60ms`。
+   - 新增 `PcTaskManager` 与无抢焦、抗截屏遮挡（`WS_EX_NOACTIVATE` + `WDA_EXCLUDEFROMCAPTURE`）桌面悬浮进度卡 `GlamTaskOverlay`，长任务摘要回传上限扩至 `230` 字符。
+4. **修复 USB 串口复位、Wi-Fi SSID 截断并新增 USB 共享网络代理（`serial_port.py` / `pc_agent.py`）**：
+   - 在 `SerialLink.__enter__` 打开串口前显式设置 `dtr=False; rts=False`，避免连接 `COM7` 触发 ESP32-S3 复位与 `Write timeout`。
+   - 修复含尾随空格的电脑 Wi-Fi SSID 被 `.strip()` 截断导致同步失败的问题；新增 `_UsbXiaoZhiWsProxy` 与 USB OTA 转发，支持设备通过 USB 线直连小智云端。
+5. **SolidWorks 2025 自动化内核模块化与双端可编排规划（`sw_agent.py` / `sw_core/` / `sw_pycom.py` / `skills/` / `glam_studio.py`）**：
+   - 引入 `sw_core` 专业建模子模块（草图质量检查、特征/齿轮/弹簧/孔/阵列/外观/工程图/装配/导出/预检与审阅）、`sw_pycom` Python COM 通道及 `solidworks-auto-modeling` 技能知识库，支持 `plan` / `auto_run` 全自动建模与看屏验收。
 
 ---
 
